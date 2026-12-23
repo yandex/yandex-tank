@@ -105,7 +105,7 @@ Use indent to show that a line is a continuation of a previous one:
     autostop:
       - time(1,10)
       - http(404,1%,5s)
-      - net(xx,1,30)
+      - net(xx|xxx,1,30)
 
 .. note::
 

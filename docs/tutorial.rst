@@ -397,7 +397,7 @@ HTTP and Net codes conditions
 -----------------------------
 
 There is an option to define specific codes (404,503,100) as well as code
-groups (3xx, 5xx, xx). Also you can define relative threshold (percent
+groups (3xx, 5xx, xx|xxx). Also you can define relative threshold (percent
 from the whole amount of answer per second) or absolute (amount of
 answers with specified code per second). 
 
@@ -407,7 +407,7 @@ Examples:
 
   ``autostop: net(101,25,10)`` – stop test, if amount of 101 net-codes in every second of last 10s period is more than 25 (absolute threshold).
 
-  ``autostop: net(xx,25,10)`` – stop test, if amount of non-zero net-codes in every second of last 10s period is more than 25 (absolute threshold).
+  ``autostop: net(xx|xxx,25,10)`` – stop test, if amount of network errors (net-codes of two or three digits) in every second of last 10s period is more than 25 (absolute threshold).
 
 Average time conditions
 -----------------------
@@ -428,7 +428,7 @@ So, if we want to stop test when all answers in 1 second period are 5xx plus som
     autostop:
       - time(1s,10s)
       - http(5xx,100%,1s)
-      - net(xx,1,30)
+      - net(xx|xxx,1,30)
 
 Logging
 =======
@@ -484,7 +484,7 @@ For ``load.yaml`` like this:
     autostop:
       - time(1,10)
       - http(5xx,100%,1s)
-      - net(xx,1,30)
+      - net(xx|xxx,1,30)
 
 Results in phout
 ================

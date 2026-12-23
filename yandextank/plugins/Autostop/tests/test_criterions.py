@@ -176,6 +176,14 @@ def test_net_criterion_fires_on_real_error_code():
     assert criterion.notify(data(length=10, net={'110': 1, '0': 9}), None) is True
 
 
+@pytest.mark.parametrize('code, fires', [('0', False), ('13', True), ('110', True), ('777', True), ('999', True)])
+def test_net_mask_from_docs_catches_network_errors(code, fires):
+    # Запись из документации. x — ровно одна цифра, поэтому xx без xxx таймаут 110 не ловит.
+    criterion = NetCodesCriterion(FakeAutostop(), 'xx|xxx, 1, 1s')
+
+    assert criterion.notify(data(length=1, net={code: 1}), None) is fires
+
+
 @pytest.mark.parametrize(
     'criterion, sample',
     [

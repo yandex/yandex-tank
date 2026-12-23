@@ -878,12 +878,15 @@ Basic criteria types
 
 :http:
   Stop the test if the count of responses in time period (specified) with HTTP codes fitting the mask is larger then the specified absolute or relative value.
+  In the mask ``x`` stands for exactly one digit: ``5xx`` means 500-599.
 
   Examples: ``http(404,10,15) http(5xx, 10%, 1m)``.
   Exit code - 22
 
 :net:
-  Like ``http``, but for network codes. Use ``xx`` for all non-zero codes.
+  Like ``http``, but for network codes. Use ``xx|xxx`` for network errors: it means any code of two or three digits.
+
+  Example: ``net(xx|xxx, 1%, 10s)``.
 
   Exit code - 23
 
