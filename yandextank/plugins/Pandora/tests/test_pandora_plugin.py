@@ -422,7 +422,7 @@ def test_capability_probe_requires_version_one(output, expected):
     probe = MagicMock(returncode=0, stdout=output)
     with patch('yandextank.plugins.Pandora.plugin.subprocess.run', return_value=probe) as run:
         assert plugin._supports_managed_expvar() is expected
-    run.assert_called_once_with(['/path/to/pandora', '-capabilities'], capture_output=True, text=True, timeout=2)
+    run.assert_called_once_with(['/path/to/pandora', '-capabilities'], capture_output=True, text=True, timeout=15)
 
 
 def test_capability_probe_failure_falls_back_to_legacy():

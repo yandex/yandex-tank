@@ -136,7 +136,7 @@ class Plugin(GeneratorPlugin):
 
     def _supports_managed_expvar(self):
         try:
-            result = subprocess.run([self.pandora_cmd, '-capabilities'], capture_output=True, text=True, timeout=2)
+            result = subprocess.run([self.pandora_cmd, '-capabilities'], capture_output=True, text=True, timeout=15)
             capability = json.loads(result.stdout).get('managed_expvar_fd') if result.returncode == 0 else None
             return type(capability) is int and capability == 1
         except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, AttributeError):
