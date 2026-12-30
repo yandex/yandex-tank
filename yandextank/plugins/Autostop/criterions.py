@@ -8,6 +8,7 @@ from yandextank.common.util import expand_to_seconds, expand_to_milliseconds
 from ...common.interfaces import AbstractCriterion
 from ..Phantom import Plugin as PhantomPlugin
 from ..Pandora import Plugin as PandoraPlugin
+from ..Pandora.stages import pool_stages
 
 logger = logging.getLogger(__name__)
 
@@ -507,11 +508,15 @@ class UsedInstancesCriterion(AbstractCriterion):
                 raise ValueError("Cannot create 'instances' criterion" " with zero instances limit")
         elif self.autostop.core.get_option('pandora', 'enabled', False):
             config = autostop.core.get_plugin_of_type(PandoraPlugin).config_contents
+            pool_instances = []
             for pool in config["pools"]:
                 if pool["startup"]["type"] == "once":
-                    self.threads_limit += pool["startup"]["times"]
+                    pool_instances.append(pool["startup"]["times"])
                 else:
                     raise ValueError("Cannot create 'instances' criterion" " startup type must be 'once'")
+            self.threads_limit = max(
+                (sum(pool_instances[n] for n in stage) for stage in pool_stages(config)), default=0
+            )
         else:
             raise ValueError(
                 "Cannot create relative 'instances' criterion" " either phantom or pandora must be enabled"

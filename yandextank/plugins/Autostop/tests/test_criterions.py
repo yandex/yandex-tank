@@ -310,6 +310,50 @@ def test_instances_relative_level_uses_generator_limit():
     assert criterion.notify(data(), stat={'metrics': {'instances': 60}}) is True
 
 
+AS_STAGES = {'pools_as_stages': True}
+
+
+def ten_pools(key):
+    """Пять пулов по 1 инстансу и пять по 1000. Большие в середине: предел — не первая и не последняя стадия."""
+    pandora = FakePandora(times=1)
+    pools = [{'startup': {'type': 'once', 'times': times}} for times in [1] * 3 + [1000] * 5 + [1] * 2]
+    pandora.config_contents = {'pools': pools, **key}
+    return pandora
+
+
+@pytest.mark.parametrize(
+    'param_str, key, threshold',
+    [
+        ('90%,5s', AS_STAGES, 900),
+        ('90%,5s', {}, 4504),
+        ('90%,5s', {'pools_as_stages': False}, 4504),
+        ('900,5s', AS_STAGES, 900),
+        ('900,5s', {}, 900),
+    ],
+)
+def test_instances_threshold_of_several_pools(param_str, key, threshold):
+    """100% — инстансы самой большой стадии: пулы по очереди не бывают заняты все сразу."""
+
+    def seconds_to_fire(instances):
+        criterion = instances_criterion(param_str, PANDORA_ON, ten_pools(key))
+        for second in range(1, 11):
+            if criterion.notify(data(), stat={'metrics': {'instances': instances}}):
+                return second
+
+    assert seconds_to_fire(threshold) is None
+    assert seconds_to_fire(threshold + 1) == 5
+
+
+@pytest.mark.parametrize('key', [AS_STAGES, {}])
+@pytest.mark.parametrize('pool', [0, 9])
+def test_instances_criterion_checks_startup_of_every_pool(key, pool):
+    pandora = ten_pools(key)
+    pandora.config_contents['pools'][pool]['startup'] = {'type': 'const', 'ops': 1, 'duration': '1s'}
+
+    with pytest.raises(ValueError, match="startup type must be 'once'"):
+        instances_criterion('90%,5s', PANDORA_ON, pandora)
+
+
 def test_instances_criterion_refuses_startup_other_than_once():
     """Схема не 'once' — лимит инстансов неизвестен, и критерий обязан отказаться, а не считать от нуля."""
     pandora = FakePandora(times=10)
