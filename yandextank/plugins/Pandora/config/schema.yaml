@@ -14,6 +14,12 @@ config_content:
   type: dict
   default: {}
   description: Pandora config contents
+  allow_unknown: true
+  schema:
+    pools_as_stages:
+      type: boolean
+      nullable: true
+      description: Run pools one by one in the order they are listed instead of all at once. Requires Pandora 0.8.7 or newer
 config_file:
   type: string
   default: ''

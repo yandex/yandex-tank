@@ -722,3 +722,34 @@ def test_removed_plugin_section_without_package(monkeypatch, section, enabled_in
     assert raw[name] == dict(content, enabled=enabled_in_raw, package=package)
     assert validated.validated[name]['enabled'] is False
     assert name not in {name for name, _, _ in validated.plugins}
+
+
+def pandora_config(config_content):
+    return {
+        'core': {},
+        'pandora': {'enabled': True, 'package': 'yandextank.plugins.Pandora', 'config_content': config_content},
+    }
+
+
+@pytest.mark.parametrize(
+    'keys',
+    [
+        {},
+        {'pools_as_stages': True},
+        {'pools_as_stages': False},
+        {'pools_as_stages': None},
+        # custom Pandora builds have their own top-level keys
+        {'production-profile': True},
+    ],
+)
+def test_pandora_config_content_is_kept_as_is(keys):
+    config_content = dict(keys, pools=[{'id': 'a'}])
+    validated, _ = TankConfig(pandora_config(copy.deepcopy(config_content))).validate()
+    assert validated.validated['pandora']['config_content'] == config_content
+
+
+@pytest.mark.parametrize('value', ['true', '${env:X}', 1])
+def test_pandora_pools_as_stages_is_not_boolean(value):
+    with pytest.raises(ValidationError) as e:
+        TankConfig(pandora_config({'pools_as_stages': value, 'pools': [{'id': 'a'}]})).validate()
+    assert e.value.errors == {'pandora': {'config_content': [{'pools_as_stages': ['must be of boolean type']}]}}

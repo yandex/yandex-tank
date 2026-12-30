@@ -260,11 +260,13 @@ class Option(object):
     def _get_scheme_converter(self):
         if self.name == 'enabled':
             return self.TYPE_CASTERS['boolean']
-        if self.schema.get(self.name) is None:
+        # a nested option gets the rule of its parent as a schema, so its name may match a rule like allow_unknown
+        option_schema = self.schema.get(self.name)
+        if not isinstance(option_schema, dict):
             logger.warning('Unknown plugin option %s:%s', self.plugin, self.name)
             raise UnknownOption('{}:{}'.format(self.plugin, self.name))
 
-        _type = self.schema[self.name].get('type', None)
+        _type = option_schema.get('type', None)
         if _type is None:
             logger.warning('Option %s:%s: no type specified in schema', self.plugin, self.name)
             return self.dummy_converter

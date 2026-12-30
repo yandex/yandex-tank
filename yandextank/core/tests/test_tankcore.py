@@ -16,7 +16,7 @@ from yandextank.common import monitoring
 from yandextank.common.exceptions import GeneratorNotFound
 from yandextank.common.interfaces import MonitoringPlugin
 from yandextank.common.monitoring import DefaultCollector, MonitoringPanel
-from yandextank.config_converter.converter import convert_ini
+from yandextank.config_converter.converter import convert_ini, convert_single_option
 from yandextank.core import TankCore
 from yandextank.core.tankcore import Job
 from yandextank.core.tankworker import parse_options, TankInfo
@@ -396,6 +396,13 @@ def test_convert_ini_drops_removed_plugin_sections(tmp_path):
     assert convert_ini(str(ini)) == {
         'phantom': {'package': 'yandextank.plugins.Phantom', 'address': 'localhost'},
         'core': {},
+    }
+
+
+@pytest.mark.parametrize('key', ['my-key', 'allow_unknown', 'schema'])
+def test_convert_nested_option_named_like_schema_rule(key):
+    assert convert_single_option(f'pandora.config_content.{key}', 'value') == {
+        'pandora': {'package': 'yandextank.plugins.Pandora', 'config_content': {key: 'value'}}
     }
 
 

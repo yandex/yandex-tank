@@ -434,6 +434,15 @@ Pandora
 -------------------------
 *\- Pandora config contents. Default:* ``{}``
 
+:``pools_as_stages`` (boolean):
+ *\- Run pools one by one in the order they are listed instead of all at once. Requires Pandora 0.8.7 or newer.*
+
+ :nullable:
+  True
+
+:allow_unknown:
+ True
+
 ``config_file`` (string)
 ------------------------
 *\- Pandora config file path. Default:* ``""``
