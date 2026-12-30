@@ -253,6 +253,30 @@ class TestFileMultiReader(object):
         mr.close()
         return errors
 
+    def test_tail_written_after_empty_read(self, tmp_path):
+        # Генератор дописал хвост и закончил сразу после того, как ридер ничего не нашёл.
+        phout = tmp_path / 'phout'
+        phout.write_text('first\n')
+        stop = Event()
+        mr = FileMultiReader(str(phout), stop)
+        opened_file = mr._opened_file
+
+        class GeneratorFinishesAfterEmptyRead:
+            def __getattr__(self, name):
+                return getattr(opened_file, name)
+
+            def read(self, size):
+                result = opened_file.read(size)
+                if not result and not stop.is_set():
+                    with phout.open('a') as f:
+                        f.write('tail\n')
+                    stop.set()
+                return result
+
+        mr._opened_file = GeneratorFinishesAfterEmptyRead()
+        assert ''.join(iter(mr.get_file().read, None)) == 'first\ntail\n'
+        mr.close()
+
     @pytest.mark.benchmark(min_rounds=10)
     def test_read(self, benchmark):
         errors = benchmark(self.phout_multi_read)

@@ -215,6 +215,13 @@ class AbstractCriterion(object):
         raise NotImplementedError("Abstract methods requires overriding")
 
 
+class SequentialReaders(list):
+    """
+    Readers of the files a generator fills one after another: once a later file gets data, the earlier ones are complete.
+    A plain collection from GeneratorPlugin.get_reader means that the files are filled at the same time.
+    """
+
+
 class GeneratorPlugin(AbstractPlugin):
     DEFAULT_INFO = {
         'address': '',

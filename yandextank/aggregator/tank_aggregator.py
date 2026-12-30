@@ -10,7 +10,7 @@ from typing import Collection
 
 from .aggregator import Aggregator, DataPoller
 from .chopper import TimeChopper
-from yandextank.common.interfaces import AggregateResultListener, StatsReader
+from yandextank.common.interfaces import AggregateResultListener, SequentialReaders, StatsReader
 
 from load.contrib.netort.data_processing import Drain, Chopper, get_nowait_from_queue
 
@@ -77,7 +77,10 @@ class TankAggregator(object):
             if not isinstance(readers, Collection):
                 readers = [readers]
 
-            sources = [self.poller.poll(r) for r in readers]
+            if isinstance(readers, SequentialReaders):
+                sources = [self.poller.poll_sequential(readers)]
+            else:
+                sources = [self.poller.poll(r) for r in readers]
             pipeline = Aggregator(TimeChopper(sources), aggregator_config)
             self.drain = Drain(pipeline, self.results)
             self.drain.start()

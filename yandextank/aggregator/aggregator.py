@@ -125,8 +125,16 @@ class DataPoller:
     def poll(self, source):
         return _data_poller(source, self._pool_period, self._max_wait)
 
+    def poll_sequential(self, sources):
+        """
+        Источники, которые наполняются по очереди, как один. По тишине не закрываются: пауза перед следующим
+        источником неотличима от зависшего ответа, и строки после него пропали бы.
+        """
+        for source in sources:
+            yield from _data_poller(source, self._pool_period, self._max_wait, close_on_silence=False)
 
-def _data_poller(source, poll_period, max_wait):
+
+def _data_poller(source, poll_period, max_wait, close_on_silence=True):
     wait_cntr_max = max_wait // poll_period or 1
     wait_counter = 0
     started = False
@@ -139,7 +147,7 @@ def _data_poller(source, poll_period, max_wait):
             # секунда без новой статистики у Bfg и Pandora: на нём спим, иначе поллер крутится вхолостую.
             if len(chunk):
                 continue
-        elif not started:
+        elif not started or not close_on_silence:
             # Пул pandora может начинаться с ops: 0 дольше max_wait: тишину считаем от первых данных,
             # а None отдаём наружу, чтобы TimeChopper не ждал этот источник (конец — StopIteration ридера).
             yield None

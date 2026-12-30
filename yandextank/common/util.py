@@ -714,6 +714,8 @@ class FileMultiReader(object):
         :param _len: number of characters to read
         :rtype: (string, int)
         """
+        # Конец проверяем до чтения: после пустого чтения генератор мог дописать хвост и завершиться.
+        stopped = self.stop.is_set()
         self.wait_lock()
         try:
             self._opened_file.seek(pos)
@@ -721,7 +723,7 @@ class FileMultiReader(object):
             stop_pos = self._opened_file.tell()
         finally:
             self.unlock()
-        if not result and self.stop.is_set():
+        if not result and stopped:
             result = None
         return result, stop_pos
 

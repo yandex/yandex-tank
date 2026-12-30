@@ -2,6 +2,7 @@ from contextlib import nullcontext
 import fcntl
 import logging
 from http.server import SimpleHTTPRequestHandler, HTTPServer
+from itertools import islice
 import os
 import time
 
@@ -669,6 +670,77 @@ def test_real_pandora_managed_expvar_reports_sent_rps(pandora_server, tmp_path):
         reader.close()
         if plugin.process_stderr:
             plugin.process_stderr.close()
+
+
+def make_plugin_with_phouts(tmp_path, pools_as_stages, pools):
+    plugin = Plugin(MagicMock(), {}, 'pandora')
+    phouts = [tmp_path / f'{n}.log' for n in range(pools)]
+    plugin.config_contents = {
+        'pools_as_stages': pools_as_stages,
+        'pools': [{'result': {'type': 'phout', 'destination': str(phout)}} for phout in phouts],
+    }
+    plugin._add_report_files_to_artifacts()
+    return plugin, phouts
+
+
+def phout_line(tag):
+    return f'1700000000.000\t{tag}' + '\t0' * 9 + '\t200\n'
+
+
+def read_tags(reader, reads=5):
+    chunks = list(islice(reader, reads))
+    assert len(chunks) < reads, 'The file is not finished'
+    return [tag for chunk in chunks if chunk is not None for tag in chunk.tag]
+
+
+def test_stage_file_ends_when_a_later_stage_writes(tmp_path):
+    plugin, phouts = make_plugin_with_phouts(tmp_path, True, pools=3)
+    first, second, third = plugin.get_reader()
+    phouts[0].write_text(phout_line('a'))
+    assert list(next(first).tag) == ['a']
+    assert next(first) is None
+    # Вторая стадия не сделала ни одного выстрела, данные появились сразу в третьей.
+    phouts[2].write_text(phout_line('c'))
+    assert read_tags(first) == []
+    assert read_tags(second) == []
+    assert list(next(third).tag) == ['c']
+    assert next(third) is None
+    plugin.output_finished.set()
+    assert read_tags(third) == []
+
+
+def test_stage_tail_written_right_before_the_next_stage_is_read(tmp_path):
+    plugin, phouts = make_plugin_with_phouts(tmp_path, True, pools=2)
+    first, _ = plugin.get_reader()
+    opened_file = plugin.reader[0]._opened_file
+
+    class NextStageStartsAfterEmptyRead:
+        def __getattr__(self, name):
+            return getattr(opened_file, name)
+
+        def read(self, size):
+            result = opened_file.read(size)
+            if not result and not phouts[1].stat().st_size:
+                phouts[0].write_text(phout_line('tail'))
+                phouts[1].write_text(phout_line('next'))
+            return result
+
+    plugin.reader[0]._opened_file = NextStageStartsAfterEmptyRead()
+    assert read_tags(first) == ['tail']
+
+
+@pytest.mark.parametrize('pools_as_stages', [False, None])
+def test_simultaneous_pool_file_ends_with_the_generator(tmp_path, pools_as_stages):
+    plugin, phouts = make_plugin_with_phouts(tmp_path, pools_as_stages, pools=2)
+    first, second = plugin.get_reader()
+    phouts[1].write_text(phout_line('b'))
+    assert list(next(second).tag) == ['b']
+    assert next(first) is None
+    phouts[0].write_text(phout_line('a'))
+    assert list(next(first).tag) == ['a']
+    assert next(first) is None
+    plugin.output_finished.set()
+    assert read_tags(first) == read_tags(second) == []
 
 
 LINE = {'type': 'line', 'from': 1000, 'to': 3000, 'duration': '1m'}

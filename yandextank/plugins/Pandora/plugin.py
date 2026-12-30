@@ -18,10 +18,11 @@ from yandextank.plugins.Pandora.sample_reader import SampleReader, SampleWatcher
 from yandextank.plugins.Pandora.output_log_reader import PandoraOutputReader, tail_lines_after
 
 from .reader import PandoraStatsReader
+from .stages import is_idle_step, pool_stages
 from ..Console import Plugin as ConsolePlugin
 from ..Console import screen as ConsoleScreen
 from ..Phantom import PhantomReader, string_to_df
-from ...common.interfaces import AbstractInfoWidget, GeneratorPlugin
+from ...common.interfaces import AbstractInfoWidget, GeneratorPlugin, SequentialReaders
 from ...common.util import expand_to_seconds, FileMultiReader
 
 logger = logging.getLogger(__name__)
@@ -299,9 +300,23 @@ class Plugin(GeneratorPlugin):
         )
 
     def get_reader(self, parser=string_to_df):
+        stages = pool_stages(self.config_contents)
         if self.reader is None:
-            self.reader = [FileMultiReader(f, self.output_finished) for f in self.report_files]
-        return [PhantomReader(reader.get_file(), parser=parser) for reader in self.reader]
+            # Пулы могут писать в один файл, а читать его надо один раз.
+            first_stage, last_stage = {}, {}
+            for n, stage in enumerate(stages):
+                for pool in stage:
+                    path = os.path.realpath(self.report_files[pool])
+                    first_stage.setdefault(path, n)
+                    last_stage[path] = n
+            self.reader = []
+            for path in first_stage:
+                # Файл закончен, когда начался другой, который до этого пустовал. Если к файлу ещё вернётся
+                # одна из следующих стадий, читаем его до конца стрельбы, а файлы между ними — после.
+                later_files = [later for later in first_stage if first_stage[later] > last_stage[path]]
+                self.reader.append(FileMultiReader(path, _PhoutFinished(self.output_finished, later_files)))
+        readers = [PhantomReader(reader.get_file(), parser=parser) for reader in self.reader]
+        return SequentialReaders(readers) if len(stages) > 1 else readers
 
     def get_stats_reader(self):
         if self.stats_reader is None:
@@ -481,12 +496,18 @@ class Plugin(GeneratorPlugin):
         return retcode
 
 
-def _is_idle_step(step):
-    if step.get('type') == 'const':
-        return not step.get('ops')
-    if step.get('type') in ('line', 'step'):
-        return not step.get('from') and not step.get('to')
-    return False
+class _PhoutFinished:
+    """
+    Конец phout: генератор завершился или пишет уже файлы следующих стадий. Стадия закрывает свои файлы раньше,
+    чем стартует следующая.
+    """
+
+    def __init__(self, output_finished, later_files):
+        self.output_finished = output_finished
+        self.later_files = later_files
+
+    def is_set(self):
+        return self.output_finished.is_set() or any(os.path.getsize(f) for f in self.later_files)
 
 
 def check_idle_gaps(pool_number, schedule, max_wait):
@@ -500,7 +521,7 @@ def check_idle_gaps(pool_number, schedule, max_wait):
     for step in schedule or []:
         if not isinstance(step, dict):
             continue
-        if _is_idle_step(step):
+        if is_idle_step(step):
             idle += expand_to_seconds(str(step.get('duration', 0)))
             continue
         if started and idle and idle > max_wait:
