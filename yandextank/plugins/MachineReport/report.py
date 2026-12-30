@@ -14,25 +14,28 @@ import subprocess
 from collections import Counter, defaultdict, namedtuple
 from decimal import Decimal
 from fractions import Fraction
-from itertools import chain
+from itertools import chain, islice
 
 import numpy as np
 
 from load.contrib.netort.resource import open_file
 from yandextank.aggregator.aggregator import Worker
+from yandextank.plugins.Pandora.stages import is_idle_step
 from yandextank.stepper.format import StpdReader
 from yandextank.stepper.instance_plan import LoadPlanBuilder
 from yandextank.stepper.load_plan import Const, Line, Stairway, StepFactory
 from yandextank.stepper.util import parse_duration as stepper_ms
 
 SCHEMA_VERSION = 'machine_report.v1'
-PLUGIN_VERSION = '0.3.0'
+PLUGIN_VERSION = '0.4.0'
 REPORT_FILE = 'report.json'
 HIST_FILE = 'hist.v1.jsonl.gz'
 DISCARDED_TAG = 'discarded'
 DISCARDED_CODE = '777'
 # pandora tags a shot without a tag (and an invalid ammo) with it: not a case of its own
 EMPTY_TAG = '__EMPTY__'
+# the earliest response of a phout is looked for among this many first rows: they are written as responses come
+PHOUT_HEAD = 1000
 # responses may come this long after the schedule ends; a wider span of data seconds is a stray timestamp
 MAX_TAIL_S = 3600
 QUANTILES = ('50', '75', '90', '95', '98', '99', '100')
@@ -165,11 +168,11 @@ def parse_steps(schedule, allowed=tuple(_STEP_ARGS)):
 # kind, start and duration in seconds of the schedule; from_rps and to_rps; segments: [(t0, t1, rate0, rate1)]
 # of a linear rate relative to start, None when the rate is unknown (unlimited or instances); impulses: [(t, shots)];
 # from_instances and to_instances of a phase of an instances schedule; holds: the phase keeps its level until the
-# ammo ends, past its duration.
+# ammo ends, past its duration; stop: the start of the next stage, which ends the plan and the windows of the phase.
 Phase = namedtuple(
     'Phase',
-    'kind start duration from_rps to_rps segments impulses from_instances to_instances holds',
-    defaults=(None, None, False),
+    'kind start duration from_rps to_rps segments impulses from_instances to_instances holds stop',
+    defaults=(None, None, False, math.inf),
 )
 
 
@@ -381,7 +384,7 @@ def _transport(gun_type, tls):
 
 
 class Pool(object):
-    def __init__(self, profile, phases, grpc_by_default=False, shots=None, cut=None):
+    def __init__(self, profile, phases, grpc_by_default=False, shots=None, cut=None, delay=None):
         self.profile = profile
         self.phases = phases
         # an HTTP/2 pool without TLS taken for gRPC over h2c without an override: the plugin warns about it
@@ -390,9 +393,12 @@ class Pool(object):
         self.shots = [s for phase in phases for s in _phase_shots(phase)] if shots is None else shots
         # seconds from the schedule start to the first planned shot the ammo did not reach, None when it reached all
         self.cut = cut
+        # planned start of the stage of the pool, seconds: the length of the pause that opens its schedule; None for a
+        # pool of the first stage, which has no such pause
+        self.delay = delay
 
     @classmethod
-    def from_pandora(cls, pool, override=None):
+    def from_pandora(cls, pool, override=None, delay=None):
         """A pool of the patched pandora config (ammo files are local paths there)."""
         # load_profile of v1 has no field for these, and a report would equate different loads
         if pool.get('rps-per-instance'):
@@ -413,6 +419,8 @@ class Pool(object):
         else:
             ammo_sha256 = None
         rps = parse_steps(pool['rps'], RPS_STEPS)
+        if delay is not None:
+            rps = parse_steps({'type': 'const', 'ops': 0, 'duration': decimal_text(delay) + 's'}) + rps
         startup = parse_steps(pool.get('startup') or [])
         phases, start = [], Fraction(0)
         for kind, args, _ in rps:
@@ -429,7 +437,8 @@ class Pool(object):
             'ammo_type': _profile_string(ammo['type'], 'ammo type') if ammo.get('type') else None,
             'ammo_sha256': ammo_sha256,
         }
-        return cls(profile, phases, transport == 'h2c' and gun_type.startswith('http2') and not override)
+        grpc_by_default = transport == 'h2c' and gun_type.startswith('http2') and not override
+        return cls(profile, phases, grpc_by_default, delay=delay)
 
     @classmethod
     def from_stepper(cls, wrapper, gun, http, tls, threads=1, override=None, resource_manager=None):
@@ -520,11 +529,13 @@ class Pool(object):
         unknown plan and for a schedule not in rps."""
         if self.profile['load_type'] != 'rps':
             return None
-        cut = math.inf if self.cut is None else self.cut
         plan = defaultdict(Fraction)
         for phase in self.phases:
+            cut = phase.stop if self.cut is None else min(self.cut, phase.stop)
+            if phase.start >= cut:
+                continue
             if phase.segments is None:
-                for second in range(math.floor(phase.start), math.ceil(phase.start + phase.duration)):
+                for second in range(math.floor(phase.start), math.ceil(min(phase.start + phase.duration, cut))):
                     plan[second] = None
                 continue
             for t, shots in phase.impulses:
@@ -542,12 +553,86 @@ class Pool(object):
                         plan[second] += (u1 - u0) * (rate(u0) + rate(u1)) / 2
         return plan
 
+    def moved(self, start, stop):
+        """The pool with its stage at start instead of the planned one and the next stage at stop, seconds from S; the
+        pause that opens the schedule lasts until start."""
+        shift = start - (self.delay or 0)
+        phases = [phase._replace(start=phase.start + shift, stop=stop) for phase in self.phases]
+        if self.delay is not None:
+            phases[0] = _phase('const', {'ops': Fraction(0), 'duration': Fraction(start)}, Fraction(0))._replace(
+                stop=stop
+            )
+        return Pool(self.profile, phases, self.grpc_by_default)
 
-def pandora_pools(pools, overrides=()):
+
+def _pandora_seconds(rps):
+    """Seconds a pandora pool shoots by its schedule: pandora does not wait for the steps without load at the end."""
+    steps = parse_steps(rps, RPS_STEPS)
+    while steps and is_idle_step(dict(steps[-1][1], type=steps[-1][0])):
+        steps.pop()
+    return sum(_phase(kind, args, 0).duration for kind, args, _ in steps)
+
+
+def pandora_pools(pools, overrides=(), stages=()):
+    """Pools of the patched pandora config. stages: numbers of the pools by stage in the order they shoot (pool_stages).
+    The schedule of a pool after the first stage opens with a pause until the planned start of its stage: load_profile
+    of v1 has no other way to tell stages from pools that shoot at once."""
     if not pools:
         raise ValueError('pandora config has no pools')
     overrides = list(overrides or [])
-    return [Pool.from_pandora(pool, overrides[i] if i < len(overrides) else None) for i, pool in enumerate(pools)]
+    delays, start = {}, 0
+    for stage, following in zip(stages, stages[1:]):
+        start += max(_pandora_seconds(pools[i]['rps']) for i in stage)
+        delays.update(dict.fromkeys(following, start))
+    return [
+        Pool.from_pandora(pool, overrides[i] if i < len(overrides) else None, delays.get(i))
+        for i, pool in enumerate(pools)
+    ]
+
+
+def first_response(path):
+    """Epoch seconds of the first response (or discarded shot) of a phout, None for a phout without one. A row without
+    a newline is cut by the stop of the generator: the aggregator does not read it either."""
+    try:
+        with open(path, 'rb') as f:
+            rows = [row.split(b'\t') for row in islice(f, PHOUT_HEAD) if row.endswith(b'\n')]
+        return min((Fraction(row[0].decode()) + Fraction(int(row[2]), 10**6) for row in rows), default=None)
+    except (OSError, ValueError, IndexError) as e:
+        raise NoReport('no telling when the pool started to shoot, cannot read its phout {}: {}'.format(path, e))
+
+
+def place_stages(pools, stages, first_responses, first, end):
+    """(S, pools at the times their stages really had) of pools that shoot stage by stage. first_responses: by pool, None
+    for a pool that has not shot; first and end: the first second with data and E.
+
+    A stage starts at its first response minus the planned time to its first shot. S and the seconds of the aggregator
+    go by responses too: by the time of the shot the plan would run ahead of the responses. The first stage that has
+    shot starts at S, as a single pool does. A stage that has not shot starts as planned, but not before E, or its plan
+    would count as not met."""
+    start, last, starts = None, 0, []
+    for stage in stages:
+        planned = pools[stage[0]].delay or 0
+        responses = [first_responses[i] for i in stage if first_responses[i] is not None]
+        if not responses:
+            starts.append(None)
+            continue
+        to_shot = min((pools[i].first_shot - planned for i in stage if pools[i].shots), default=0)
+        if start is None:
+            start = first - math.floor(to_shot)
+        else:
+            # a jump of the clock back must not put a stage before the previous one
+            last = max(last, min(responses) - to_shot - start)
+        starts.append(last)
+    if start is None:
+        raise NoReport('no telling when the stages started: the aggregator delivered seconds, the phouts have no rows')
+    placed, stop = list(pools), math.inf
+    for stage, shot_at in zip(stages[::-1], starts[::-1]):
+        for i in stage:
+            at = max(pools[i].delay or 0, end - start) if shot_at is None else shot_at
+            placed[i] = pools[i].moved(at, stop)
+        if shot_at is not None:
+            stop = shot_at
+    return start, placed
 
 
 def stepper_pools(sources, overrides=(), resource_manager=None):
@@ -864,18 +949,20 @@ class _Window(object):
 
 def _windows(phases, start, end, trim):
     """[S, E) of the test, a phase-<n> window for every started phase, a steady-<n> one for a const phase. A phase
-    that holds its level until the ammo ends runs to E."""
+    that holds its level until the ammo ends runs to E. No window runs past the start of the next stage, but a phase
+    window is at least a second long."""
     windows = [_Window('test', 'test', None, start, end)]
     for index, (_, phase) in enumerate(phases):
+        stop = end if phase.stop == math.inf else min(end, start + math.floor(phase.stop))
         if start + phase.start < end:
             low = start + math.floor(phase.start)
-            top = end if phase.holds else min(end, start + math.ceil(phase.start + phase.duration))
+            top = stop if phase.holds else min(stop, start + math.ceil(phase.start + phase.duration))
             windows.append(_Window('phase-{}'.format(index), 'phase', index, low, max(low + 1, top)))
         # a const(0) pause has no load to be steady in
         level = phase.from_rps if phase.from_instances is None else phase.from_instances
         if phase.kind == 'const' and level > 0:
             low = start + math.ceil(phase.start) + trim
-            high = (end if phase.holds else min(end, start + math.floor(phase.start + phase.duration))) - trim
+            high = (stop if phase.holds else min(stop, start + math.floor(phase.start + phase.duration))) - trim
             if high - low >= 1:
                 windows.append(_Window('steady-{}'.format(index), 'steady', index, low, high))
     return windows
@@ -897,18 +984,21 @@ def _phase_doc(index, pool, phase):
 
 def build(seconds, hist_lines, ctx):
     """The report from per-second summaries (in any order, a ts may repeat) and the hist.v1 lines written for
-    them. ctx holds pools, trim_s, elapsed_s (the shooting by a monotonic clock) and the sections the plugin knows
-    before the shooting ends."""
+    them. ctx holds pools, stages (numbers of the pools by stage), first_responses (by pool, for more than one stage),
+    trim_s, elapsed_s (the shooting by a monotonic clock) and the sections the plugin knows before the shooting ends."""
     merged = merge_seconds(seconds)
     if not merged:
         raise NoReport('the aggregator delivered no seconds')
-    pools = ctx['pools']
+    pools, stages = ctx['pools'], ctx['stages']
     first, last = min(merged), max(merged)
-    # S: the schedule start is the first second with data minus the time to the first planned shot
-    start = first - math.floor(min((p.first_shot for p in pools if p.first_shot is not None), default=0))
     end = last + 1
     # instances and stpd_file shoot until the ammo ends: their bound is the shooting by the clock of the plugin
     ends = [p.end for p in pools]
+    if len(stages) > 1:
+        start, pools = place_stages(pools, stages, ctx['first_responses'], first, end)
+    else:
+        # S: the schedule start is the first second with data minus the time to the first planned shot
+        start = first - math.floor(min((p.first_shot for p in pools if p.first_shot is not None), default=0))
     bound = max(ends) if None not in ends else ctx['elapsed_s']
     if end - start > bound + MAX_TAIL_S:
         raise NoReport(
@@ -979,7 +1069,14 @@ def build(seconds, hist_lines, ctx):
         'generator': dict(
             ctx['generator'],
             cpu=cpu,
-            saturation=saturation(ctx['saturation'], snapshots, capacity, rendered, per_second, pools),
+            saturation=saturation(
+                ctx['saturation'],
+                snapshots,
+                capacity,
+                rendered,
+                per_second,
+                instances_limits(pools, stages, phases, windows),
+            ),
         ),
         'target': dict(
             ctx['target'],
@@ -1409,22 +1506,35 @@ def _rate_peak(snapshots, num, den, length):
     return best
 
 
-def saturation(thresholds, snapshots, capacity, windows, per_second, pools):
+def instances_limits(pools, stages, phases, windows):
+    """{window id: instances that may be busy at once}: the sum of the limits of the pools (pandora: startup instances)
+    of the stage of a window, the largest stage for the test window. None when a pool there has no known limit or does
+    not shoot rps: an instances or stpd schedule keeps the instances busy by design."""
+    limits = []
+    for stage in stages:
+        each = [pools[i].profile['instances'] if pools[i].profile['load_type'] == 'rps' else None for i in stage]
+        limits.append(None if None in each else sum(each))
+    out = {}
+    for w in windows:
+        pool = None if w.phase_index is None else phases[w.phase_index][0]
+        own = [limit for stage, limit in zip(stages, limits) if pool is None or pool in stage]
+        out[w.id] = None if None in own else max(own)
+    return out
+
+
+def saturation(thresholds, snapshots, capacity, windows, per_second, limits):
     """Signals of the generator being the bottleneck that crossed their thresholds in the test and steady windows.
     A value is the highest over sustain_s seconds in a row of the window (all of it when shorter): a second-long
-    burst does not count, and the end of a ramp is not averaged away. The instances threshold is the sum of the
-    instances limits of the pools (pandora: its startup instances), only when all of them shoot rps: an instances or
-    stpd schedule keeps the instances busy by design; seconds without instances are skipped. PLAN_NOT_MET is mostly
-    the share of discarded shots, but it also catches seconds without data: a generator that stalled discards
-    nothing."""
+    burst does not count, and the end of a ramp is not averaged away. limits: the instances threshold by window id
+    (instances_limits), no signal without one; seconds without instances are skipped. PLAN_NOT_MET is mostly the share
+    of discarded shots, but it also catches seconds without data: a generator that stalled discards nothing."""
     length = thresholds['sustain_s']
     seconds = {s['ts']: s for s in per_second}
-    limits = [p.profile['instances'] if p.profile['load_type'] == 'rps' else None for p in pools]
-    limit = None if None in limits else sum(limits)
     signals, judged = [], False
     for w in windows:
         if w['kind'] not in ('test', 'steady'):
             continue
+        limit = limits[w['id']]
         span = [seconds[ts] for ts in range(w['start_ts'], w['end_ts'])]
         responses = [s['rps'] for s in span]
         discarded = [s['net_codes'].get(DISCARDED_CODE, 0) for s in span]

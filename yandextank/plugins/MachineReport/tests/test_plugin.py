@@ -29,6 +29,9 @@ from test_report import (
     once,
     pandora_pool,
     phout,
+    quick_aggregate,
+    shots,
+    signals,
     stepper_wrapper,
     stpd,
     tank_cgroup,
@@ -558,6 +561,68 @@ def test_once_pool_silent_after_its_schedule(tmp_path):
     shoot(plugin)
     plugin.post_process(0)
     assert [p['kind'] for p in published(core)['phases']] == ['once', 'const']
+
+
+def shoot_queue(tmp_path, phouts, **config):
+    """A shooting of two pools of 40 s, 10 and 20 rps, by a phout per pool. The report files, the plugin and its core."""
+    gen = generator(tmp_path, ([const(10, '40s')], [const(20, '40s')]))
+    gen.config_contents.update(config)
+    gen.report_files = [str(tmp_path / '{}_phout.log'.format(i)) for i in range(2)]
+    for path, rows in zip(gen.report_files, phouts):
+        with open(path, 'w') as f:
+            f.write(phout(rows))
+    plugin, core = make(tmp_path, gen=gen)
+    plugin.configure()
+    plugin.prepare_test()
+    plugin.start_test()
+    for data in quick_aggregate(phouts[0] + phouts[1]):
+        plugin.on_aggregated_data(data, {'ts': data['ts'], 'metrics': {'instances': 3, 'reqps': 10}})
+    return gen.report_files, plugin, core
+
+
+def pandora_stages(tmp_path, late=0.5):
+    """Pools one by one, the second starts late seconds after the end of the first by the plan."""
+    phouts = [shots(0, 40, 10, tag='get_user'), shots(40 + late, 40, 20, 0.02, tag='search')]
+    return shoot_queue(tmp_path, phouts, pools_as_stages=True)
+
+
+def test_pools_as_stages(tmp_path):
+    _, plugin, core = pandora_stages(tmp_path)
+    assert plugin.post_process(0) == 0
+    doc = published(core)
+    assert [p['schedule'] for p in doc['provenance']['load_profile']['pools']] == [
+        ['const(10,40s)'],
+        ['const(0,40s)', 'const(20,40s)'],
+    ]
+    assert [(p['start_offset_s'], p['duration_s']) for p in doc['phases']] == [(0, 40), (0, 40.5), (40.5, 40)]
+    assert signals(doc) == {}
+    same_as_fixture(doc, 'pandora_stages.json')
+
+
+@pytest.mark.parametrize('config', [{}, {'pools_as_stages': False}, {'pools_as_stages': None}])
+def test_pools_at_once(tmp_path, config):
+    """Without the key both pools start with the test, and their phouts are none of the plugin's business."""
+    phouts = [shots(0, 40, 10, tag='get_user'), shots(0, 40, 20, tag='search')]
+    paths, plugin, core = shoot_queue(tmp_path, phouts, **config)
+    for path in paths:
+        os.remove(path)
+    assert plugin.post_process(0) == 0
+    doc = published(core)
+    assert [(p['start_offset_s'], p['duration_s']) for p in doc['phases']] == [(0, 40), (0, 40)]
+    assert {s['planned_rps'] for s in doc['load']['per_second']} == {30}
+    staged = load(source('tests', 'fixtures', 'machine_report', 'valid', 'pandora_stages.json'))
+    assert doc['provenance']['load_profile_sha256'] != staged['provenance']['load_profile_sha256']
+
+
+def test_pools_as_stages_unreadable_phout(tmp_path, caplog):
+    """The second stage has shot, when it started is unknown: no report, the reason is in the log."""
+    paths, plugin, core = pandora_stages(tmp_path)
+    with open(paths[1], 'w') as f:
+        f.write('not a phout\n')
+    with caplog.at_level(logging.WARNING):
+        assert plugin.post_process(0) == 0
+    assert files(core) == []
+    assert 'no telling when the pool started to shoot' in caplog.text and paths[1] in caplog.text
 
 
 def test_hooks_never_raise(tmp_path):

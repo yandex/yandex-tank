@@ -7,7 +7,7 @@ import gzip
 import os
 import time
 import types
-from collections import Counter
+from collections import Counter, defaultdict
 from fractions import Fraction
 from itertools import chain, islice
 
@@ -120,6 +120,7 @@ def summarize(data, instances=10):
 def context(pools, **overrides):
     ctx = {
         'pools': pools,
+        'stages': [list(range(len(pools)))],
         'trim_s': 15,
         'provenance': {
             'plugin_version': report.PLUGIN_VERSION,
@@ -355,6 +356,369 @@ def test_no_steady_for_zero_const():
     rows = [(T + s + 0.1 * i, 'a', 1000, 0, 200) for s in list(range(20)) + list(range(40, 60)) for i in range(10)]
     doc = build(rows, pools([const(10, '20s'), const(0, '20s'), const(10, '20s')]), trim_s=5)
     assert [w['id'] for w in doc['windows'] if w['kind'] == 'steady'] == ['steady-0', 'steady-2']
+
+
+# Pools shot one by one (pools_as_stages)
+
+
+def staged_pools(*schedules, instances=10):
+    stages = [[i] for i in range(len(schedules))]
+    return report.pandora_pools([pandora_pool(rps, startup=once(instances)) for rps in schedules], stages=stages)
+
+
+def quick_aggregate(rows):
+    """What the plugin reads of aggregate() without the tank aggregator, which takes tens of seconds on a queue of
+    5-minute stages; the second is counted in whole microseconds."""
+    seconds = defaultdict(lambda: defaultdict(list))
+    for ts, tag, us, net, proto in rows:
+        seconds[(round(ts * 1e6) + round(us)) // 10**6][tag].append((round(us), net, proto))
+
+    def part(rows):
+        us, net, proto = zip(*rows)
+        line = hist_line(us)
+        return {
+            'interval_real': {
+                'len': len(us),
+                'max': max(us),
+                'hist': {'bins': line['upper_us'], 'data': line['counts']},
+            },
+            'net_code': {'count': Counter(net)},
+            'proto_code': {'count': Counter(proto)},
+        }
+
+    return [
+        {
+            'ts': ts,
+            'overall': part(list(chain(*tags.values()))),
+            'tagged': {tag: part(rows) for tag, rows in tags.items()},
+        }
+        for ts, tags in sorted(seconds.items())
+    ]
+
+
+def test_quick_aggregate():
+    rows = [(T + 0.007 * i, 'ab'[i % 2], 1000 + 313 * i, 0 if i % 5 else 110, 200) for i in range(1000)]
+    rows += [(T + 3.0005, report.DISCARDED_TAG, 0, 777, 0)] * 5
+    assert summarize(quick_aggregate(rows)) == summarize(aggregate([[phout(rows)]]))
+
+
+def shots(first, duration, rps, latency=0.01, tag='a'):
+    """rps shots a second over duration answered in latency seconds, the first answer comes first seconds after T."""
+    return [(T + first - latency + k / rps, tag, latency * 1e6, 0, 200) for k in range(int(duration * rps))]
+
+
+def build_stages(tmp_path, schedules, phouts, limit=10, busy=lambda second: 5):
+    """Report of pools shot one by one, a phout per pool; limit: instances of a pool; busy: by the second from T."""
+    files = []
+    for i, rows in enumerate(phouts):
+        files.append(tmp_path / '{}_phout.log'.format(i))
+        files[-1].write_text(phout(rows))
+    seconds, lines = summarize(quick_aggregate(chain(*phouts)))
+    for s in seconds:
+        s['instances'] = busy(s['ts'] - T)
+    ctx = context(
+        staged_pools(*schedules, instances=limit),
+        stages=[[i] for i in range(len(schedules))],
+        first_responses=[report.first_response(str(f)) for f in files],
+    )
+    doc = report.build(seconds, lines, ctx)
+    assert not errors(validator('machine_report'), 'machine_report', doc)
+    return doc
+
+
+def spans(doc, *kinds):
+    """{window id: (start, end)} from S of the windows of kinds."""
+    start = window(doc, 'test')['start_ts']
+    return {w['id']: (w['start_ts'] - start, w['end_ts'] - start) for w in doc['windows'] if w['kind'] in kinds}
+
+
+def offsets(doc):
+    return [(p['pool'], p['start_offset_s'], p['duration_s']) for p in doc['phases']]
+
+
+def planned(doc, *seconds):
+    return [doc['load']['per_second'][s]['planned_rps'] for s in seconds]
+
+
+QUEUE = [const(100, '300s')], [const(200, '300s')]
+
+
+@pytest.mark.parametrize(
+    'schedules, delays',
+    [
+        (QUEUE, ['const(0,300s)']),
+        # the leading pause is there even when the stages before the pool take no time by the plan
+        (([once(1)], *QUEUE), ['const(0,0s)', 'const(0,300s)']),
+        # pandora does not wait for steps without load at the end of a pool
+        (([const(100, '300s'), const(0, '60s')], const(200, '300s')), ['const(0,300s)']),
+        (([const(100, '300s'), line(0, 0, '60s'), step(0, 0, 1, '60s')], const(200, '300s')), ['const(0,300s)']),
+        (([const(100, '5m')], [const(0, '30s'), const(200, '5m')], once(1)), ['const(0,300s)', 'const(0,630s)']),
+        ((const(1, '1500ms'), const(1, '1s')), ['const(0,1.5s)']),
+    ],
+)
+def test_stage_opens_with_a_planned_pause(schedules, delays):
+    alone = pools(*schedules)
+    staged = staged_pools(*schedules)
+    assert staged[0].profile == alone[0].profile
+    assert [p.profile['schedule'] for p in staged[1:]] == [
+        [delay] + p.profile['schedule'] for delay, p in zip(delays, alone[1:])
+    ]
+    assert {k: v for k, v in staged[1].profile.items() if k != 'schedule'} == {
+        k: v for k, v in alone[1].profile.items() if k != 'schedule'
+    }
+
+
+def test_one_stage_changes_no_profile():
+    """Without the key all pools are one stage: the profile, and with it the hash, stays what it was."""
+    config = [pandora_pool(rps) for rps in QUEUE]
+    profiles = [p.profile for p in report.pandora_pools(config)]
+    assert [p.profile for p in report.pandora_pools(config, stages=[[0, 1]])] == profiles
+    assert [p['schedule'] for p in profiles] == [['const(100,300s)'], ['const(200,300s)']]
+    assert [p.profile for p in staged_pools(*QUEUE)] != profiles
+
+
+def test_stage_later_than_planned(tmp_path):
+    docs = {}
+    for late in (0, 0.1, 3):
+        docs[late] = build_stages(tmp_path, QUEUE, [shots(0, 300, 100), shots(300 + late, 300, 200, tag='b')])
+        assert 'PLAN_NOT_MET' not in {code for code, _ in signals(docs[late])}
+        assert offsets(docs[late]) == [(0, 0, 300), (1, 0, 300 + late), (1, 300 + late, 300)]
+    # the hash is of the plan, runs of one config are comparable
+    assert len({doc['provenance']['load_profile_sha256'] for doc in docs.values()}) == 1
+    assert planned(docs[3], 299, 300, 301, 302, 303, 602) == [100, 0, 0, 0, 200, 200]
+    assert planned(docs[0.1], 299, 300, 301) == [100, pytest.approx(180), 200]
+    assert spans(docs[3], 'phase', 'steady') == {
+        'phase-0': (0, 300),
+        'steady-0': (15, 285),
+        'phase-1': (0, 303),
+        'phase-2': (303, 603),
+        'steady-2': (318, 588),
+    }
+    assert window(docs[3], 'steady-2')['cases'].keys() == {'b'}
+
+
+@pytest.mark.parametrize('latency', [2, 3])
+def test_stage_with_slow_responses(tmp_path, latency):
+    """The second stage starts after the last response of the first one. S and the seconds go by responses, and so does
+    the start of the stage: by its first shot the plan would run latency seconds ahead of the responses."""
+    second = 300 + 2 * latency
+    doc = build_stages(tmp_path, QUEUE, [shots(latency, 300, 100, latency), shots(second, 300, 200, latency)])
+    assert window(doc, 'test')['start_ts'] == T + latency
+    assert offsets(doc)[2] == (1, 300 + latency, 300)
+    assert signals(doc) == {}
+
+
+def test_stage_opens_with_its_own_pause(tmp_path):
+    schedules = [const(100, '120s')], [const(0, '30s'), const(200, '120s')]
+    doc = build_stages(tmp_path, schedules, [shots(0, 120, 100), shots(150, 120, 200)])
+    assert offsets(doc) == [(0, 0, 120), (1, 0, 120), (1, 120, 30), (1, 150, 120)]
+    assert spans(doc, 'phase', 'steady') == {
+        'phase-0': (0, 120),
+        'steady-0': (15, 105),
+        'phase-1': (0, 120),
+        'phase-2': (120, 150),
+        'phase-3': (150, 270),
+        'steady-3': (165, 255),
+    }
+    assert planned(doc, 119, 120, 149, 150) == [100, 0, 0, 200]
+    assert signals(doc) == {}
+
+
+def test_queue_opens_with_a_pause(tmp_path):
+    """S counts the pause of the first stage back from its first response, as for a single pool."""
+    schedules = [const(0, '10s'), const(100, '60s')], [const(200, '60s')]
+    doc = build_stages(tmp_path, schedules, [shots(0, 60, 100), shots(61, 60, 200)])
+    assert window(doc, 'test')['start_ts'] == T - 10
+    assert offsets(doc) == [(0, 0, 10), (0, 10, 60), (1, 0, 71), (1, 71, 60)]
+    assert signals(doc) == {}
+
+
+def test_ammo_of_a_stage_ends_before_its_schedule(tmp_path):
+    doc = build_stages(tmp_path, QUEUE, [shots(0, 60, 100), shots(60, 300, 200, tag='b')])
+    assert offsets(doc) == [(0, 0, 300), (1, 0, 60), (1, 60, 300)]
+    assert spans(doc, 'phase', 'steady') == {
+        'phase-0': (0, 60),
+        'steady-0': (15, 45),
+        'phase-1': (0, 60),
+        'phase-2': (60, 360),
+        'steady-2': (75, 345),
+    }
+    assert window(doc, 'phase-0')['cases'].keys() == {'a'}
+    assert planned(doc, 59, 60, 299, 300, 359) == [100, 200, 200, 200, 200]
+    assert doc['provenance']['load_profile']['pools'][1]['schedule'] == ['const(0,300s)', 'const(200,300s)']
+
+
+def test_phases_after_the_end_of_their_stage(tmp_path):
+    """The ammo ended in the first of four steps: the rest of the stage plans nothing in the time of the next one. A
+    started phase must have a window (report.Validate), so theirs are the shortest ones."""
+    first = [const(100, '100s'), const(300, '50s'), once(7), {'type': 'unlimited', 'duration': '30s'}]
+    doc = build_stages(tmp_path, [first, const(200, '300s')], [shots(0, 60.4, 100), shots(60.5, 300, 200)])
+    assert offsets(doc)[:4] == [(0, 0, 100), (0, 100, 50), (0, 150, 0), (0, 150, 30)]
+    assert spans(doc, 'phase', 'steady') == {
+        'phase-0': (0, 60),
+        'steady-0': (15, 45),
+        'phase-1': (100, 101),
+        'phase-2': (150, 151),
+        'phase-3': (150, 151),
+        'phase-4': (0, 61),
+        'phase-5': (60, 361),
+        'steady-5': (76, 345),
+    }
+    assert planned(doc, 59, 60, 61, 100, 150, 179) == [100, 150, 200, 200, 200, 200]
+
+
+@pytest.mark.parametrize(
+    'end, step',
+    [(60, once(1000)), (60.5, {'type': 'unlimited', 'duration': '30s'})],
+    ids=['once', 'unlimited'],
+)
+def test_step_due_when_the_next_stage_starts(tmp_path, end, step):
+    """The ammo ended right before the step: the plan of the stage ends where the next one starts, without the step."""
+    first = [const(100, '{}ms'.format(int(end * 1000))), step, const(100, '240s')]
+    doc = build_stages(tmp_path, [first, const(200, '65s')], [shots(0, end, 100), shots(end, 65, 200)])
+    assert planned(doc, 59, 60, 61) == [100, 100 * (end - 60) + 200 * (61 - end), 200]
+    assert signals(doc) == {}
+
+
+def test_once_before_a_stage(tmp_path):
+    doc = build_stages(tmp_path, [once(1), const(100, '60s')], [shots(0.05, 1, 1), shots(0.06, 60, 100)])
+    assert spans(doc, 'phase', 'steady') == {
+        'phase-0': (0, 1),
+        'phase-1': (0, 1),
+        'phase-2': (0, 61),
+        'steady-2': (16, 45),
+    }
+    assert planned(doc, 0, 1) == [pytest.approx(1 + 94), 100]
+
+
+@pytest.mark.parametrize('hung', [False, True], ids=['before-its-planned-start', 'after-its-planned-start'])
+def test_autostop_before_the_second_stage(tmp_path, hung):
+    """The second pool has not shot. The plan of its stage must not get into the report even when a hung response of the
+    first one kept the test running past the planned start."""
+    rows = shots(0, 300, 100) + [(T + 299.9, 'a', 40e6, 110, 0)] if hung else shots(0, 200, 100)
+    doc = build_stages(tmp_path, QUEUE, [rows, []])
+    length = 340 if hung else 200
+    assert spans(doc, 'test', 'phase', 'steady') == {
+        'test': (0, length),
+        'phase-0': (0, min(300, length)),
+        'steady-0': (15, min(300, length) - 15),
+        'phase-1': (0, length),
+    }
+    assert offsets(doc)[1:] == [(1, 0, max(300, length)), (1, max(300, length), 300)]
+    assert planned(doc, length - 1) == [0 if hung else 100]
+    if hung:
+        assert planned(doc, 299, 300) == [100, 0]
+    assert signals(doc) == {}
+
+
+def test_stage_after_one_without_responses(tmp_path):
+    """A pool without a single shot (its schedule is a pause) takes no time in pandora: the next stage opens the test."""
+    schedules = const(0, '20s'), const(100, '60s'), const(200, '60s')
+    doc = build_stages(tmp_path, schedules, [[], shots(0, 60, 100), shots(60, 60, 200)])
+    assert window(doc, 'test')['start_ts'] == T
+    assert offsets(doc) == [(0, 120, 20), (1, 0, 0), (1, 0, 60), (2, 0, 60), (2, 60, 60)]
+    assert 'phase-0' not in spans(doc, 'phase')
+    assert signals(doc) == {}
+
+
+def test_clock_jump_keeps_the_order_of_stages():
+    """The clock went 100 s back in the third stage: by its responses it would start before the second one."""
+    staged = staged_pools(const(1, '60s'), const(1, '60s'), const(1, '60s'))
+    start, placed = report.place_stages(staged, [[0], [1], [2]], [T, T + 60, T + 20], T, T + 120)
+    assert start == T
+    assert [p.phases[-1].start for p in placed] == [0, 60, 60]
+
+
+def test_stage_starts_with_discarded_shots(tmp_path):
+    """A shot discarded by the generator starts the stage as a response does: S counts both."""
+    discarded = [(T + 60 + 0.01 * i, report.DISCARDED_TAG, 0, 777, 0) for i in range(100)]
+    doc = build_stages(
+        tmp_path, [const(100, '60s'), const(100, '60s')], [shots(0, 60, 100), discarded + shots(65, 55, 100)]
+    )
+    assert offsets(doc)[2] == (1, 60, 60)
+
+
+def test_stray_timestamp_in_a_queue(tmp_path):
+    for phouts in ([[(T, 'a', 1000, 0, 200)], [(T + 1e7, 'a', 1000, 0, 200)]], [[(T + 1e7, 'a', 1000, 0, 200)], []]):
+        phouts[0].insert(0, (T, 'a', 1000, 0, 200))
+        with pytest.raises(report.NoReport, match='stray'):
+            build_stages(tmp_path, [const(1, '10s'), const(1, '10s')], phouts)
+
+
+def test_first_response(tmp_path):
+    """send_ts + interval_real over the head of the phout: rows are written as responses come, not in the order of
+    shots, and the last one may be cut."""
+    path = tmp_path / 'phout.log'
+    path.write_text('')
+    assert report.first_response(str(path)) is None
+    slow, quick = (T + 0.5, 'a', 2e6, 0, 200), (T + 1.123, 'b#1', 4567, 0, 200)
+    path.write_text(phout([slow, quick]))
+    assert report.first_response(str(path)) == T + Fraction('1.127567')
+    path.write_text(phout([slow]) + phout([quick])[:20])
+    assert report.first_response(str(path)) == T + Fraction('2.5')
+    path.write_text(phout([quick])[:20])
+    assert report.first_response(str(path)) is None
+
+
+@pytest.mark.parametrize('text', [None, 'no columns\n', 'a\tb\tc\n', '1790000000.0\ttag\tnone\n'])
+def test_first_response_unreadable(tmp_path, text):
+    path = tmp_path / 'phout.log'
+    if text is not None:
+        path.write_text(text)
+    with pytest.raises(report.NoReport, match='phout.log'):
+        report.first_response(str(path))
+
+
+def test_no_responses_in_the_phouts_no_report():
+    """The aggregator delivered seconds, the phouts are empty: no telling when the stages started."""
+    seconds, lines = summarize(aggregate([[phout(shots(0, 5, 10))]]))
+    ctx = context(staged_pools(*QUEUE), stages=[[0], [1]], first_responses=[None, None])
+    with pytest.raises(report.NoReport, match='phout'):
+        report.build(seconds, lines, ctx)
+
+
+def test_instances_exhausted_in_a_stage(tmp_path):
+    """All instances of the second stage are busy. The limit is of the stage of the window and not the sum of the
+    pools, which never shoot together."""
+    schedules = [const(10, '100s')], [const(20, '100s')]
+    phouts = [shots(0, 100, 10), shots(100, 100, 20)]
+    doc = build_stages(tmp_path, schedules, phouts, limit=1000, busy=lambda s: 1000 if s >= 100 else 500)
+    assert signals(doc) == {('INSTANCES_EXHAUSTED', w): (1000, 'count', 1000) for w in ('test', 'steady-2')}
+
+
+def test_instances_limit_by_stage():
+    """steady: the sum of its stage; test: the largest stage. Unknown instances of a pool leave its stage and the test
+    without a limit."""
+    config = [pandora_pool(const(1, '60s'), startup=once(n)) for n in (10, 20, 100)]
+    phases = [(i, None) for i in range(3)]
+    windows = [report._Window('test', 'test', None, 0, 1)]
+    windows += [report._Window('steady-{}'.format(i), 'steady', i, 0, 1) for i in range(3)]
+    limits = lambda stages: report.instances_limits(  # noqa: E731
+        report.pandora_pools(config, stages=stages), stages, phases, windows
+    )
+    assert limits([[0, 1, 2]]) == dict.fromkeys(('test', 'steady-0', 'steady-1', 'steady-2'), 130)
+    assert limits([[0], [1], [2]]) == {'test': 100, 'steady-0': 10, 'steady-1': 20, 'steady-2': 100}
+    assert limits([[0, 1], [2]]) == {'test': 100, 'steady-0': 30, 'steady-1': 30, 'steady-2': 100}
+    config[1]['startup'] = {'type': 'unlimited', 'duration': '10s'}
+    assert limits([[0], [1], [2]]) == {'test': None, 'steady-0': 10, 'steady-1': None, 'steady-2': 100}
+
+
+def test_stages_of_several_pools():
+    """The functions know stages, not the key: pools of one stage start together and it lasts as its longest pool."""
+    config = [pandora_pool(rps) for rps in (const(10, '20s'), const(20, '60s'), const(0, '5s'), const(30, '60s'))]
+    config[2]['rps'] = [const(0, '5s'), const(5, '30s')]
+    stages = [[0, 1], [2, 3]]
+    staged = report.pandora_pools(config, stages=stages)
+    assert [p.profile['schedule'][0] for p in staged] == [
+        'const(10,20s)',
+        'const(20,60s)',
+        'const(0,60s)',
+        'const(0,60s)',
+    ]
+    start, placed = report.place_stages(staged, stages, [T, T + 1, T + 70, T + 64], T, T + 130)
+    assert start == T
+    # pool 3 has no pause of its own: its first response is the start of the stage
+    assert [[phase.start for phase in p.phases] for p in placed] == [[0], [0], [0, 64, 69], [0, 64]]
 
 
 def test_empty_tag_is_not_a_case():
@@ -1545,7 +1909,7 @@ def test_saturation_signals():
 
 
 def test_saturation_unknown_without_data():
-    assert report.saturation(THRESHOLDS, [], 1, [], [], []) == {'status': 'unknown', 'signals': []}
+    assert report.saturation(THRESHOLDS, [], 1, [], [], {}) == {'status': 'unknown', 'signals': []}
 
 
 def const_run(instances=5):

@@ -14,6 +14,7 @@ from collections import defaultdict
 
 from ...common.interfaces import AbstractPlugin, AggregateResultListener, DummyCollector, MonitoringDataListener
 from ...version import VERSION as TANK_VERSION
+from ..Pandora.stages import pool_stages
 from . import report
 
 logger = logging.getLogger(__name__)
@@ -39,6 +40,7 @@ class Plugin(AbstractPlugin, AggregateResultListener, MonitoringDataListener):
     def __init__(self, core, cfg, name):
         super(Plugin, self).__init__(core, cfg, name)
         self._pools = None
+        self._stages = []  # numbers of the pools by stage, in the order the stages shoot
         self._gun_type = None
         self._gun_version = None
         self._address = None
@@ -110,7 +112,8 @@ class Plugin(AbstractPlugin, AggregateResultListener, MonitoringDataListener):
         if kind == 'pandora':
             if generator.config_contents is None:
                 return  # the generator is prepared after this section: start_test reads the profile
-            pools = report.pandora_pools(generator.config_contents['pools'], self.get_option('pools'))
+            stages = pool_stages(generator.config_contents)
+            pools = report.pandora_pools(generator.config_contents['pools'], self.get_option('pools'), stages)
             targets = [p.get('gun', {}).get('target') for p in generator.config_contents['pools']]
             address = next((str(t) for t in targets if t), None)
         elif kind == 'phantom':
@@ -131,6 +134,7 @@ class Plugin(AbstractPlugin, AggregateResultListener, MonitoringDataListener):
             raise report.NoReport('generator {} is not supported by plugin {}'.format(kind, report.PLUGIN_VERSION))
         if kind != 'pandora':
             pools = report.stepper_pools(sources, self.get_option('pools'), self.core.resource_manager)
+            stages = [list(range(len(pools)))]
         # all phantom streams write one phout, the aggregator reads it as one source
         report.check_pauses(pools, self.core.get_option('core', 'aggregator_max_wait', 31), shared=kind != 'pandora')
         for i, pool in enumerate(pools):
@@ -141,7 +145,7 @@ class Plugin(AbstractPlugin, AggregateResultListener, MonitoringDataListener):
                     i,
                     i,
                 )
-        self._pools, self._gun_type, self._address = pools, kind, address
+        self._pools, self._stages, self._gun_type, self._address = pools, stages, kind, address
         self._gun_version = report.pandora_version(generator.pandora_cmd) if kind == 'pandora' else None
 
     def _open(self):
@@ -305,6 +309,8 @@ class Plugin(AbstractPlugin, AggregateResultListener, MonitoringDataListener):
             logger.warning('MachineReport: generator dc %s differs from metaconf.firestarter.dc %s', dc, requested_dc)
         return {
             'pools': self._pools,
+            'stages': self._stages,
+            'first_responses': self._first_responses(),
             'trim_s': section.get('steady_trim_s', 15),
             'provenance': {
                 'plugin_version': report.PLUGIN_VERSION,
@@ -338,6 +344,12 @@ class Plugin(AbstractPlugin, AggregateResultListener, MonitoringDataListener):
             'target_cpu': self._target_cpu((section.get('target') or {}).get('cpu')),
             'perforator': self._perforator(section.get('perforator')),
         }
+
+    def _first_responses(self):
+        """The first response of each pool by its phout, read only when the pools shoot stage by stage."""
+        if len(self._stages) < 2:
+            return None
+        return [report.first_response(path) for path in self.core.job.generator_plugin.report_files]
 
     def _autostop(self):
         return next((p for p in self.core.plugins.values() if getattr(p, 'SECTION', None) == 'autostop'), None)
